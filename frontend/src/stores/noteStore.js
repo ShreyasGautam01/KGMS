@@ -1,197 +1,117 @@
 import { create } from 'zustand';
-import { mockNotes } from '../lib/mockData';
-import * as api from '../lib/api';
-import { toPlainText, buildSectionsHtml } from '../lib/textUtils';
-import useGraphStore from './graphStore';
 import toast from 'react-hot-toast';
+import * as api from '../lib/api';
+import { apiDetail } from '../lib/api';
+import { mockNotes } from '../lib/mockData';
+import { buildSectionsHtml, toPlainText } from '../lib/textUtils';
+import useGraphStore from './graphStore';
 
-// Fix #14: Helper to identify locally-created notes (vs backend UUIDs)
 const isLocalNote = (id) => id && id.startsWith('note_');
 
 const useNoteStore = create((set, get) => ({
-  // State
   notes: [],
   activeNoteId: null,
   draftTitle: '',
   draftContent: '',
   contentVersion: 0,
   searchQuery: '',
-  sortBy: 'recent', // 'recent' | 'alpha'
+  sortBy: 'recent',
   isLoading: false,
-  saveStatus: 'saved', // 'saved' | 'unsaved' | 'saving' | 'error'
+  saveStatus: 'saved',
 
-  // Computed
-  getActiveNote: () => {
-    const state = get();
-    return state.notes.find((n) => n.id === state.activeNoteId) || null;
-  },
+  getActiveNote: () => get().notes.find((n) => n.id === get().activeNoteId) || null,
 
   getFilteredNotes: () => {
-    const state = get();
-    let filtered = [...state.notes];
-
-    // Search filter (strip HTML tags so formatting tags don't pollute matches)
-    if (state.searchQuery.trim()) {
-      const q = state.searchQuery.toLowerCase();
-      filtered = filtered.filter(
-        (n) =>
-          (n.title || '').toLowerCase().includes(q) ||
-          toPlainText(n.content || '').toLowerCase().includes(q)
-      );
-    }
-
-    // Sort
-    switch (state.sortBy) {
-      case 'alpha':
-        filtered.sort((a, b) => a.title.localeCompare(b.title));
-        break;
-      case 'recent':
-      default:
-        filtered.sort(
-          (a, b) => new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt)
-        );
-        break;
-    }
-
-    return filtered;
+    const { notes, searchQuery, sortBy } = get();
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = q
+      ? notes.filter((n) => (n.title || '').toLowerCase().includes(q) || toPlainText(n.content || '').toLowerCase().includes(q))
+      : [...notes];
+    return sortBy === 'alpha'
+      ? filtered.sort((a, b) => a.title.localeCompare(b.title))
+      : filtered.sort((a, b) => new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt));
   },
 
-  // Actions
   loadNotes: async () => {
     set({ isLoading: true });
+    let list = mockNotes;
     if (api.isBackendOnline()) {
       try {
-        const notes = await api.fetchNotes();
-        if (notes) {
-          set({ notes, isLoading: false });
-          // Set active note if none selected and notes exist
-          if (notes.length > 0 && !get().activeNoteId) {
-            get().setActiveNote(notes[0].id);
-          }
-          return;
-        }
+        list = (await api.fetchNotes()) || mockNotes;
       } catch (err) {
-        console.error("Failed to load notes from API:", err);
-        toast.error("Failed to load notes");
+        console.error('Failed to load notes from API:', err);
+        toast.error('Failed to load notes');
       }
     }
-    // Fallback to mock
-    set({ notes: mockNotes, isLoading: false });
-    if (mockNotes.length > 0 && !get().activeNoteId) {
-      get().setActiveNote(mockNotes[0].id);
-    }
+    set({ notes: list, isLoading: false });
+    if (list.length > 0 && !get().activeNoteId) get().setActiveNote(list[0].id);
   },
 
   setActiveNote: (noteId) => {
     const note = get().notes.find((n) => n.id === noteId);
-    set({
-      activeNoteId: noteId,
-      draftTitle: note?.title || '',
-      draftContent: note?.content || '',
-      saveStatus: 'saved',
-    });
+    set({ activeNoteId: noteId, draftTitle: note?.title || '', draftContent: note?.content || '', saveStatus: 'saved' });
   },
 
-  setSearchQuery: (query) => set({ searchQuery: query }),
-  setSortBy: (sort) => set({ sortBy: sort }),
+  setSearchQuery: (searchQuery) => set({ searchQuery }),
+  setSortBy: (sortBy) => set({ sortBy }),
 
-  updateDraftTitle: (title) => {
+  updateDraftTitle: (draftTitle) => {
     const active = get().getActiveNote();
-    const isChanged = active ? title !== (active.title || '') || get().draftContent !== (active.content || '') : false;
-    set({ draftTitle: title, saveStatus: isChanged ? 'unsaved' : 'saved' });
+    const dirty = active ? draftTitle !== (active.title || '') || get().draftContent !== (active.content || '') : false;
+    set({ draftTitle, saveStatus: dirty ? 'unsaved' : 'saved' });
   },
-  updateDraftContent: (content) => {
+
+  updateDraftContent: (draftContent) => {
     const active = get().getActiveNote();
-    const isChanged = active ? get().draftTitle !== (active.title || '') || content !== (active.content || '') : false;
-    set({ draftContent: content, saveStatus: isChanged ? 'unsaved' : 'saved' });
+    const dirty = active ? get().draftTitle !== (active.title || '') || draftContent !== (active.content || '') : false;
+    set({ draftContent, saveStatus: dirty ? 'unsaved' : 'saved' });
   },
 
   createNote: async () => {
-    const tempId = `note_${Date.now()}`;
-    const newNoteData = {
-      title: 'Untitled Note',
-      content: '',
-      images: []
-    };
-
+    const payload = { title: 'Untitled Note', content: '', images: [] };
     if (api.isBackendOnline()) {
       try {
-        const serverNote = await api.createNote(newNoteData);
-        if (serverNote) {
-          set((state) => ({
-            notes: [serverNote, ...state.notes],
-            activeNoteId: serverNote.id,
-            draftTitle: serverNote.title,
-            draftContent: serverNote.content,
-          }));
+        const created = await api.createNote(payload);
+        if (created) {
+          set((s) => ({ notes: [created, ...s.notes], activeNoteId: created.id, draftTitle: created.title, draftContent: created.content }));
           useGraphStore.getState().loadGraph();
-          return serverNote.id;
+          return created.id;
         }
       } catch (err) {
-        console.error("Failed to create note on API:", err);
-        toast.error(err.response?.data?.detail || "Failed to create note");
+        console.error('Failed to create note on API:', err);
+        toast.error(apiDetail(err, 'Failed to create note'));
       }
     }
-
-    // Local fallback
-    const localNote = {
-      id: tempId,
-      ...newNoteData,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      processed: false,
-    };
-    set((state) => ({
-      notes: [localNote, ...state.notes],
-      activeNoteId: tempId,
-      draftTitle: localNote.title,
+    const id = `note_${Date.now()}`;
+    const now = new Date().toISOString();
+    set((s) => ({
+      notes: [{ id, ...payload, createdAt: now, updatedAt: now, processed: false }, ...s.notes],
+      activeNoteId: id,
+      draftTitle: payload.title,
       draftContent: '',
     }));
-    return tempId;
+    return id;
   },
 
   saveNote: async ({ onlyIfDirty = false } = {}) => {
     const { activeNoteId, draftTitle, draftContent, notes } = get();
-    if (!activeNoteId) return false;
-
-    const currentNote = notes.find((n) => n.id === activeNoteId);
-    if (!currentNote) return false;
-
+    const cur = activeNoteId && notes.find((n) => n.id === activeNoteId);
+    if (!cur) return false;
     const nextTitle = draftTitle || 'Untitled Note';
-    const isDirty = nextTitle !== (currentNote.title || '') || draftContent !== (currentNote.content || '');
-    if (onlyIfDirty && !isDirty) {
+    if (onlyIfDirty && nextTitle === (cur.title || '') && draftContent === (cur.content || '')) {
       set({ saveStatus: 'saved' });
       return false;
     }
+    const updated = { ...cur, title: nextTitle, content: draftContent };
+    set((s) => ({ saveStatus: 'saving', notes: s.notes.map((n) => (n.id === activeNoteId ? updated : n)) }));
 
-    const updatedNote = {
-      ...currentNote,
-      title: nextTitle,
-      content: draftContent,
-    };
-
-    // Update local state first for instant responsiveness
-    set((state) => ({
-      saveStatus: 'saving',
-      notes: state.notes.map((n) => (n.id === activeNoteId ? updatedNote : n)),
-    }));
-
-    // Fix #14: Use isLocalNote helper instead of prefix check
     if (api.isBackendOnline() && !isLocalNote(activeNoteId)) {
       try {
-        const saved = await api.updateNote(activeNoteId, {
-          title: updatedNote.title,
-          content: updatedNote.content,
-          images: updatedNote.images || [],
-        });
+        const saved = await api.updateNote(activeNoteId, { title: updated.title, content: updated.content, images: updated.images || [] });
         if (saved) {
-          set((state) => ({
+          set((s) => ({
             saveStatus: 'saved',
-            notes: state.notes.map((n) =>
-              n.id === activeNoteId
-                ? { ...n, ...saved, subNodeCount: saved.subNodeCount ?? n.subNodeCount }
-                : n
-            ),
+            notes: s.notes.map((n) => (n.id === activeNoteId ? { ...n, ...saved, subNodeCount: saved.subNodeCount ?? n.subNodeCount } : n)),
           }));
         } else {
           set({ saveStatus: 'saved' });
@@ -199,9 +119,9 @@ const useNoteStore = create((set, get) => ({
         useGraphStore.getState().loadGraph();
         return true;
       } catch (err) {
-        console.error("Failed to save note on API:", err);
+        console.error('Failed to save note on API:', err);
         set({ saveStatus: 'error' });
-        toast.error(err.response?.data?.detail || "Failed to save note");
+        toast.error(apiDetail(err, 'Failed to save note'));
         return false;
       }
     }
@@ -211,73 +131,45 @@ const useNoteStore = create((set, get) => ({
 
   deleteNote: async (noteId) => {
     const nextActiveId = get().activeNoteId === noteId ? null : get().activeNoteId;
-    
-    // Update local state first
-    set((state) => ({
-      notes: state.notes.filter((n) => n.id !== noteId),
-      activeNoteId: nextActiveId,
-    }));
-
-    // Fix #14: Use isLocalNote helper instead of prefix check
+    set((s) => ({ notes: s.notes.filter((n) => n.id !== noteId), activeNoteId: nextActiveId }));
     if (api.isBackendOnline() && !isLocalNote(noteId)) {
       try {
         await api.deleteNote(noteId);
         useGraphStore.getState().loadGraph();
       } catch (err) {
-        console.error("Failed to delete note on API:", err);
-        toast.error(err.response?.data?.detail || "Failed to delete note");
+        console.error('Failed to delete note on API:', err);
+        toast.error(apiDetail(err, 'Failed to delete note'));
       }
     }
-    
-    // Load next active note if any
     const remaining = get().notes;
-    if (nextActiveId) {
-      get().setActiveNote(nextActiveId);
-    } else if (remaining.length > 0) {
-      get().setActiveNote(remaining[0].id);
-    } else {
-      set({ activeNoteId: null, draftTitle: '', draftContent: '' });
-    }
+    if (nextActiveId) get().setActiveNote(nextActiveId);
+    else if (remaining.length) get().setActiveNote(remaining[0].id);
+    else set({ activeNoteId: null, draftTitle: '', draftContent: '' });
   },
 
-  addImageToNote: (noteId, imageUrl) => {
-    // Just updates the local notes list.
-    // In TipTap editor, images are saved inline in HTML or metadata.
-    set((state) => ({
-      notes: state.notes.map((n) =>
-        n.id === noteId
-          ? { ...n, images: [...(n.images || []), imageUrl] }
-          : n
-      ),
-    }));
-  },
+  addImageToNote: (noteId, imageUrl) =>
+    set((s) => ({ notes: s.notes.map((n) => (n.id === noteId ? { ...n, images: [...(n.images || []), imageUrl] } : n)) })),
 
   appendTrustedSectionsToNote: async ({ noteId, topicTitle, sections, sources }) => {
     const state = get();
-    const cleanTopic = (topicTitle || '').trim();
+    const clean = (topicTitle || '').trim();
     let target =
       (noteId && state.notes.find((n) => n.id === noteId)) ||
-      (cleanTopic && state.notes.find((n) => (n.title || '').toLowerCase() === cleanTopic.toLowerCase())) ||
+      (clean && state.notes.find((n) => (n.title || '').toLowerCase() === clean.toLowerCase())) ||
       state.getActiveNote();
-
     if (!target) {
       const createdId = await get().createNote();
       target = get().notes.find((n) => n.id === createdId);
     }
     if (!target) return null;
 
-    const currentHtml = target.id === get().activeNoteId ? (get().draftContent || target.content || '') : (target.content || '');
+    const currentHtml = target.id === get().activeNoteId ? get().draftContent || target.content || '' : target.content || '';
     const mergedHtml = buildSectionsHtml(currentHtml, sections, sources);
-    const shouldRename =
-      cleanTopic &&
-      !/^untitled note/i.test(cleanTopic) &&
-      (!target.title || /^untitled note/i.test(target.title));
-    const finalTitle = shouldRename ? cleanTopic : (target.id === get().activeNoteId && get().draftTitle ? get().draftTitle : target.title);
+    const shouldRename = clean && !/^untitled note/i.test(clean) && (!target.title || /^untitled note/i.test(target.title));
+    const finalTitle = shouldRename ? clean : target.id === get().activeNoteId && get().draftTitle ? get().draftTitle : target.title;
 
     set((s) => ({
-      notes: s.notes.map((n) =>
-        n.id === target.id ? { ...n, title: finalTitle, content: mergedHtml } : n
-      ),
+      notes: s.notes.map((n) => (n.id === target.id ? { ...n, title: finalTitle, content: mergedHtml } : n)),
       activeNoteId: target.id,
       draftTitle: finalTitle,
       draftContent: mergedHtml,
@@ -286,22 +178,16 @@ const useNoteStore = create((set, get) => ({
 
     if (api.isBackendOnline() && !isLocalNote(target.id)) {
       try {
-        const saved = await api.updateNote(target.id, {
-          title: finalTitle,
-          content: mergedHtml,
-          images: target.images || [],
-        });
+        const saved = await api.updateNote(target.id, { title: finalTitle, content: mergedHtml, images: target.images || [] });
         if (saved) {
           set((s) => ({
-            notes: s.notes.map((n) =>
-              n.id === target.id ? { ...n, ...saved, subNodeCount: n.subNodeCount } : n
-            ),
+            notes: s.notes.map((n) => (n.id === target.id ? { ...n, ...saved, subNodeCount: n.subNodeCount } : n)),
           }));
         }
         useGraphStore.getState().loadGraph();
       } catch (err) {
         console.error('Failed to persist trusted sections to note:', err);
-        toast.error(err.response?.data?.detail || 'Failed to save generated sections');
+        toast.error(apiDetail(err, 'Failed to save generated sections'));
       }
     }
     return target.id;

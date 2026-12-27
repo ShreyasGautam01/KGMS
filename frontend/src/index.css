@@ -183,8 +183,7 @@ body {
 }
 
 @media (min-width: 1025px) {
-  .sidebar-container.collapsed-desktop,
-  .context-panel.collapsed-desktop {
+  .sidebar-container.collapsed-desktop {
     visibility: hidden;
   }
 }
@@ -215,19 +214,6 @@ body {
   overflow: hidden;
 }
 
-.context-panel {
-  height: 100%;
-  min-height: 0;
-  min-width: 0;
-  position: relative;
-  border-left: 1px solid var(--surface-glass-border);
-}
-
-.context-panel.collapsed-desktop {
-  border-left: none;
-  pointer-events: none;
-}
-
 .pane-resizer {
   position: absolute;
   top: 0;
@@ -245,10 +231,6 @@ body {
 
 .pane-resizer-left {
   right: 0;
-}
-
-.pane-resizer-right {
-  left: 0;
 }
 
 /* --- Panel Base --- */
@@ -418,27 +400,7 @@ body {
   opacity: 0.4;
 }
 
-/* --- Graph Controls --- */
-.graph-controls {
-  position: absolute;
-  top: var(--space-4);
-  right: var(--space-4);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  z-index: 10;
-}
-
-.graph-controls-group {
-  display: flex;
-  flex-direction: column;
-  background: var(--surface-glass);
-  backdrop-filter: blur(12px);
-  border: 1px solid var(--surface-glass-border);
-  border-radius: var(--radius-lg);
-  overflow: hidden;
-}
-
+/* --- Graph Control Button --- */
 .graph-control-btn {
   display: flex;
   align-items: center;
@@ -464,23 +426,6 @@ body {
 
 .graph-control-btn + .graph-control-btn {
   border-top: 1px solid var(--surface-glass-border);
-}
-
-/* --- Context Panel (Right) --- */
-.context-panel {
-  border-left: 1px solid var(--surface-glass-border);
-  display: flex;
-  flex-direction: column;
-}
-
-/* --- Tab Navigation --- */
-.tab-nav {
-  display: flex;
-  padding: 0 var(--space-2);
-  border-bottom: 1px solid var(--surface-glass-border);
-  flex-shrink: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
 }
 
 .tab-btn {
@@ -613,13 +558,6 @@ body {
 .btn-sm {
   padding: var(--space-1) var(--space-3);
   font-size: var(--text-xs);
-}
-
-.btn-icon {
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border-radius: var(--radius-md);
 }
 
 /* --- Type Badges --- */
@@ -1043,35 +981,6 @@ body {
   background: var(--node-con);
 }
 
-/* --- FAB Button --- */
-.fab {
-  position: absolute;
-  bottom: var(--space-4);
-  right: var(--space-4);
-  width: 44px;
-  height: 44px;
-  border-radius: 50%;
-  background: var(--accent-gradient);
-  color: white;
-  border: none;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-shadow: var(--shadow-lg), var(--shadow-glow-violet);
-  transition: all var(--transition-base);
-  z-index: 10;
-}
-
-.fab:hover {
-  transform: scale(1.1);
-  box-shadow: var(--shadow-lg), 0 0 30px rgba(139, 92, 246, 0.4);
-}
-
-.fab:active {
-  transform: scale(0.95);
-}
-
 /* --- Tooltip --- */
 .tooltip {
   position: absolute;
@@ -1109,17 +1018,8 @@ body {
   to { opacity: 1; transform: translateY(0); }
 }
 
-@keyframes pulse-glow {
-  0%, 100% { box-shadow: 0 0 8px rgba(139, 92, 246, 0.2); }
-  50% { box-shadow: 0 0 20px rgba(139, 92, 246, 0.5); }
-}
-
 @keyframes spin {
   to { transform: rotate(360deg); }
-}
-
-.animate-pulse-glow {
-  animation: pulse-glow 2s ease infinite;
 }
 
 .spinner {
@@ -1215,12 +1115,6 @@ body {
   .view-tab {
     padding: 4px 8px;
     font-size: 11px;
-  }
-
-  .kgms-graph-legend {
-    gap: 5px;
-    padding: 4px 8px;
-    font-size: 9.5px;
   }
 }
 
@@ -1492,27 +1386,6 @@ body {
     width: 100%;
   }
 
-  .context-panel {
-    display: flex;
-    position: fixed;
-    top: 0;
-    right: 0;
-    width: min(380px, 92vw);
-    height: 100vh;
-    z-index: 1000;
-    transform: translateX(105%);
-    visibility: hidden;
-    transition: transform var(--transition-base);
-    box-shadow: var(--shadow-lg);
-    pointer-events: none;
-  }
-
-  .context-panel.open {
-    transform: translateX(0);
-    pointer-events: auto !important;
-    visibility: visible !important;
-  }
-
   .drawer-mobile-close {
     display: inline-flex;
     align-items: center;
@@ -1576,11 +1449,6 @@ body {
     font-size: 11px;
   }
 
-  .mobile-toggle-right {
-    order: 3;
-    margin-left: auto;
-  }
-
   .kgms-header-left {
     display: contents;
   }
@@ -1602,24 +1470,6 @@ body {
     padding: 3px 5px;
     gap: 2px;
   }
-}
-
-/* --- Usage Dashboard (footer widget) --- */
-.usage-dashboard {
-  display: flex;
-  gap: var(--space-3);
-  padding: var(--space-2) var(--space-4);
-  border-top: 1px solid var(--surface-glass-border);
-  background: var(--bg-secondary);
-  flex-shrink: 0;
-}
-
-.usage-item {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  font-size: 10px;
-  color: var(--text-tertiary);
 }
 
 .usage-dot {
@@ -1726,11 +1576,7 @@ body {
   100% { transform: translateX(100%); }
 }
 
-/* --- Note Card Delete Button (#22) --- */
-.note-card {
-  position: relative;
-}
-
+/* --- Note Card Delete Button --- */
 .note-card-delete {
   position: absolute;
   top: 8px;
@@ -1948,25 +1794,6 @@ body {
   height: 16px;
   background: var(--surface-glass-border);
   margin: 0 4px;
-}
-
-.kgms-graph-legend {
-  position: absolute;
-  bottom: var(--space-3);
-  right: var(--space-3);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 5px 10px;
-  font-size: 10px;
-  color: var(--text-secondary);
-  background: rgba(9, 9, 11, 0.85);
-  backdrop-filter: blur(8px);
-  border: 1px solid var(--surface-glass-border);
-  border-radius: var(--radius-md);
-  z-index: 400;
-  pointer-events: none;
 }
 
 .kgms-legend-dot {
@@ -2624,3 +2451,22 @@ body {
     gap: 2px;
   }
 }
+
+/* --- Compact Layout & Tone Utilities --- */
+.fx { display: flex; }
+.fx-col { display: flex; flex-direction: column; }
+.fx-wrap { flex-wrap: wrap; }
+.ai-c { align-items: center; }
+.jc-sb { justify-content: space-between; }
+.f1 { flex: 1; min-width: 0; }
+.minw-0 { min-width: 0; }
+.gap-4 { gap: 4px; }
+.gap-5 { gap: 5px; }
+.gap-6 { gap: 6px; }
+.gap-7 { gap: 7px; }
+.gap-8 { gap: 8px; }
+.gap-10 { gap: 10px; }
+.gap-12 { gap: 12px; }
+.txt-10 { font-size: 10px; }
+.txt-tert { color: var(--text-tertiary); }
+.btn-green-outline { border-color: rgba(34, 197, 94, 0.32); color: #4ade80; }

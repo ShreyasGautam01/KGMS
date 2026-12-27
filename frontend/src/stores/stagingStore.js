@@ -1,82 +1,57 @@
 import { create } from 'zustand';
-import { mockStagingItems } from '../lib/mockData';
-import * as api from '../lib/api';
 import toast from 'react-hot-toast';
+import * as api from '../lib/api';
+import { apiDetail } from '../lib/api';
+import { mockStagingItems } from '../lib/mockData';
+
+const FILTERS = {
+  nodes: (i) => i.type === 'node',
+  edges: (i) => i.type === 'edge',
+  deep: (i) => i.source === 'deep_optimization',
+};
 
 const useStagingStore = create((set, get) => ({
-  // State
   items: [],
   dismissedIds: new Set(),
-  filter: 'all', // 'all' | 'nodes' | 'edges' | 'deep'
-  dismissingId: null, // for animation
-  approvingIds: {}, // map of itemId -> true while approve request is in flight
-  errorsById: {}, // map of itemId -> error message on approval/dismiss failure
+  filter: 'all',
+  dismissingId: null,
+  approvingIds: {},
+  errorsById: {},
   highlightedItemId: null,
   isLoading: false,
 
-  // Computed
   getPendingItems: () => {
-    const state = get();
-    let pending = state.items.filter((item) => item.status === 'PENDING');
-
-    switch (state.filter) {
-      case 'nodes':
-        pending = pending.filter((item) => item.type === 'node');
-        break;
-      case 'edges':
-        pending = pending.filter((item) => item.type === 'edge');
-        break;
-      case 'deep':
-        pending = pending.filter((item) => item.source === 'deep_optimization');
-        break;
-      default:
-        break;
-    }
-
-    return pending;
+    const { items, filter } = get();
+    const pending = items.filter((i) => i.status === 'PENDING');
+    return FILTERS[filter] ? pending.filter(FILTERS[filter]) : pending;
   },
 
-  getPendingCount: () => {
-    return get().items.filter((item) => item.status === 'PENDING').length;
-  },
+  getPendingCount: () => get().items.filter((i) => i.status === 'PENDING').length,
 
   getFilterCounts: () => {
-    const items = get().items.filter((item) => item.status === 'PENDING');
-    return {
-      all: items.length,
-      nodes: items.filter((i) => i.type === 'node').length,
-      edges: items.filter((i) => i.type === 'edge').length,
-      deep: items.filter((i) => i.source === 'deep_optimization').length,
-    };
+    const p = get().items.filter((i) => i.status === 'PENDING');
+    return { all: p.length, nodes: p.filter(FILTERS.nodes).length, edges: p.filter(FILTERS.edges).length, deep: p.filter(FILTERS.deep).length };
   },
 
-  // Actions
   loadStagingItems: async () => {
     set({ isLoading: true });
     if (api.isBackendOnline()) {
       try {
         const items = await api.fetchStagingItems();
         if (items) {
-          // Backend returns staging items with .id, .type, .status, .source, and .data (already parsed JSON dict)
-          // We map data to match the camelCase structure of mock data if needed
-          const mappedItems = items.map(item => ({
-            id: item.id,
-            type: item.type,
-            status: item.status,
-            source: item.source,
-            createdAt: item.createdAt,
-            data: item.data,
-            dependencyStatus: item.dependencyStatus || null,
-          }));
-          set({ items: mappedItems, isLoading: false });
+          set({
+            items: items.map(({ id, type, status, source, createdAt, data, dependencyStatus = null }) => ({
+              id, type, status, source, createdAt, data, dependencyStatus,
+            })),
+            isLoading: false,
+          });
           return;
         }
       } catch (err) {
-        console.error("Failed to load staging items from API:", err);
-        toast.error("Failed to load staging items");
+        console.error('Failed to load staging items from API:', err);
+        toast.error('Failed to load staging items');
       }
     }
-    // Fallback to mock
     set({ items: mockStagingItems, isLoading: false });
   },
 
@@ -85,15 +60,8 @@ const useStagingStore = create((set, get) => ({
   focusStagingItem: (itemId) => {
     if (!itemId) return;
     set({ filter: 'all', highlightedItemId: itemId });
-    setTimeout(() => {
-      const el = document.getElementById(`staging-card-${itemId}`);
-      if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }
-    }, 60);
-    setTimeout(() => {
-      set((s) => (s.highlightedItemId === itemId ? { highlightedItemId: null } : {}));
-    }, 2200);
+    setTimeout(() => document.getElementById(`staging-card-${itemId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 60);
+    setTimeout(() => set((s) => (s.highlightedItemId === itemId ? { highlightedItemId: null } : {})), 2200);
   },
 
   updateItem: async (itemId, updates) => {
@@ -102,46 +70,27 @@ const useStagingStore = create((set, get) => ({
       try {
         const updated = await api.updateStagingItem(itemId, updates);
         if (updated) {
-          const mergedData = { ...(updated.data || {}) };
+          const merged = { ...(updated.data || {}) };
           if (prev?.data) {
-            if (!mergedData.source) {
-              mergedData.source = updates.flip_direction ? prev.data.target : prev.data.source;
-            }
-            if (!mergedData.target) {
-              mergedData.target = updates.flip_direction ? prev.data.source : prev.data.target;
-            }
+            merged.source ||= updates.flip_direction ? prev.data.target : prev.data.source;
+            merged.target ||= updates.flip_direction ? prev.data.source : prev.data.target;
           }
-          set((s) => ({
-            items: s.items.map((i) =>
-              i.id === itemId ? { ...i, ...updated, data: mergedData } : i
-            ),
-          }));
-          return { ...updated, data: mergedData };
+          set((s) => ({ items: s.items.map((i) => (i.id === itemId ? { ...i, ...updated, data: merged } : i)) }));
+          return { ...updated, data: merged };
         }
       } catch (err) {
-        const detail = err.response?.data?.detail || 'Failed to update staged relationship';
-        toast.error(detail);
+        toast.error(apiDetail(err, 'Failed to update staged relationship'));
         return null;
       }
     }
-
-    // Offline fallback refinement
     set((s) => ({
       items: s.items.map((i) => {
         if (i.id !== itemId || i.type !== 'edge') return i;
-        const d = { ...i.data };
-        if (updates.flip_direction) {
-          const tmpId = d.source_id;
-          d.source_id = d.target_id;
-          d.target_id = tmpId;
-          const tmpObj = d.source;
-          d.source = d.target;
-          d.target = tmpObj;
-        }
+        const d = { ...i.data, needsDirectionReview: false };
+        if (updates.flip_direction) [d.source_id, d.target_id, d.source, d.target] = [d.target_id, d.source_id, d.target, d.source];
         if (updates.predicate) d.predicate = updates.predicate;
         if (updates.verbalLabel !== undefined) d.verbalLabel = updates.verbalLabel;
         if (updates.rationale !== undefined) d.rationale = updates.rationale;
-        d.needsDirectionReview = false;
         return { ...i, data: d };
       }),
     }));
@@ -149,43 +98,28 @@ const useStagingStore = create((set, get) => ({
   },
 
   approveItem: async (itemId, { includeDependencies = false } = {}) => {
-    const state = get();
-    const item = state.items.find((i) => i.id === itemId);
-    if (!item || state.approvingIds[itemId]) return null;
-
+    const item = get().items.find((i) => i.id === itemId);
+    if (!item || get().approvingIds[itemId]) return null;
     set((s) => {
-      const nextErrors = { ...s.errorsById };
-      delete nextErrors[itemId];
-      return {
-        approvingIds: { ...s.approvingIds, [itemId]: true },
-        errorsById: nextErrors,
-      };
+      const nextErr = { ...s.errorsById };
+      delete nextErr[itemId];
+      return { approvingIds: { ...s.approvingIds, [itemId]: true }, errorsById: nextErr };
     });
 
     let approvedIds = [itemId];
-    let actionMsg = '';
-
+    let message = '';
     if (api.isBackendOnline()) {
       try {
         const res = await api.approveStagingItem(itemId, { includeDependencies });
-        if (Array.isArray(res?.approved_ids) && res.approved_ids.length > 0) {
-          approvedIds = res.approved_ids;
-        }
-        actionMsg = res?.message || '';
+        if (res?.approved_ids?.length) approvedIds = res.approved_ids;
+        message = res?.message || '';
       } catch (err) {
-        console.error("Failed to approve staging item on API:", err);
-        const detail =
-          err.response?.data?.detail ||
-          (err.response?.status ? `Approval failed (HTTP ${err.response.status})` : err.message) ||
-          "Failed to approve item";
+        const detail = apiDetail(err, 'Approval failed');
         toast.error(detail);
         set((s) => {
-          const nextApproving = { ...s.approvingIds };
-          delete nextApproving[itemId];
-          return {
-            approvingIds: nextApproving,
-            errorsById: { ...s.errorsById, [itemId]: detail },
-          };
+          const nextApp = { ...s.approvingIds };
+          delete nextApp[itemId];
+          return { approvingIds: nextApp, errorsById: { ...s.errorsById, [itemId]: detail } };
         });
         return null;
       }
@@ -193,58 +127,39 @@ const useStagingStore = create((set, get) => ({
 
     const approvedSet = new Set(approvedIds);
     set((s) => {
-      const nextApproving = { ...s.approvingIds };
-      delete nextApproving[itemId];
-      return {
-        items: s.items.map((i) =>
-          approvedSet.has(i.id) ? { ...i, status: 'APPROVED' } : i
-        ),
-        approvingIds: nextApproving,
-      };
+      const nextApp = { ...s.approvingIds };
+      delete nextApp[itemId];
+      return { items: s.items.map((i) => (approvedSet.has(i.id) ? { ...i, status: 'APPROVED' } : i)), approvingIds: nextApp };
     });
-
-    if (api.isBackendOnline()) {
-      await get().loadStagingItems();
-    }
-
-    return { item, approvedIds, message: actionMsg };
+    if (api.isBackendOnline()) await get().loadStagingItems();
+    return { item, approvedIds, message };
   },
 
   dismissItem: async (itemId) => {
     set({ dismissingId: itemId });
     let dismissedIds = [itemId];
-    let actionMsg = '';
-
+    let message = '';
     if (api.isBackendOnline()) {
       try {
         const res = await api.dismissStagingItem(itemId);
-        if (Array.isArray(res?.dismissed_ids) && res.dismissed_ids.length > 0) {
-          dismissedIds = res.dismissed_ids;
-        }
-        actionMsg = res?.message || '';
-      } catch (err) {
-        console.error("Failed to dismiss staging item on API:", err);
-        toast.error("Failed to dismiss item");
+        if (res?.dismissed_ids?.length) dismissedIds = res.dismissed_ids;
+        message = res?.message || '';
+      } catch {
+        toast.error('Failed to dismiss item');
         set({ dismissingId: null });
         return null;
       }
     }
-
     const dismissedSet = new Set(dismissedIds);
     setTimeout(async () => {
-      set((state) => ({
-        items: state.items.map((i) =>
-          dismissedSet.has(i.id) ? { ...i, status: 'DISMISSED' } : i
-        ),
-        dismissedIds: new Set([...state.dismissedIds, ...dismissedIds]),
+      set((s) => ({
+        items: s.items.map((i) => (dismissedSet.has(i.id) ? { ...i, status: 'DISMISSED' } : i)),
+        dismissedIds: new Set([...s.dismissedIds, ...dismissedIds]),
         dismissingId: null,
       }));
-      if (api.isBackendOnline()) {
-        await get().loadStagingItems();
-      }
+      if (api.isBackendOnline()) await get().loadStagingItems();
     }, 350);
-
-    return { dismissedIds, message: actionMsg };
+    return { dismissedIds, message };
   },
 
   restoreNode: async (nodeId) => {
@@ -252,13 +167,11 @@ const useStagingStore = create((set, get) => ({
     try {
       const res = await api.restoreStagingNode(nodeId);
       await get().loadStagingItems();
-      if (res?.restored_id) {
-        get().focusStagingItem(res.restored_id);
-      }
+      if (res?.restored_id) get().focusStagingItem(res.restored_id);
       toast.success(res?.message || `Restored concept '${nodeId}' to Staging`);
       return true;
     } catch (err) {
-      toast.error(err.response?.data?.detail || 'Failed to restore concept');
+      toast.error(apiDetail(err, 'Failed to restore concept'));
       return false;
     }
   },
@@ -272,16 +185,12 @@ const useStagingStore = create((set, get) => ({
       toast.success(res?.message || `Cleaned up ${cnt} orphaned connection(s)`);
       return cnt;
     } catch (err) {
-      toast.error(err.response?.data?.detail || 'Failed to clean up orphaned items');
+      toast.error(apiDetail(err, 'Failed to clean up orphaned items'));
       return 0;
     }
   },
 
-  // Add new items (from consolidation)
-  addItems: (newItems) =>
-    set((state) => ({
-      items: [...newItems, ...state.items],
-    })),
+  addItems: (newItems) => set((s) => ({ items: [...newItems, ...s.items] })),
 }));
 
 export default useStagingStore;

@@ -1,11 +1,3 @@
-"""
-Trusted-Source Knowledge Generation Service.
-
-Discovers authoritative academic, institutional, official-documentation,
-and reference sources for note headings, verifies domain trust and URL safety,
-and synthesizes grounded study notes + MicroBlocks + relationships using the
-attached AI (Gemini / Groq via llm_router).
-"""
 import asyncio
 import ipaddress
 import json
@@ -16,167 +8,71 @@ import xml.etree.ElementTree as ET
 from html import unescape
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlparse
-
 import httpx
-
 from app.config import settings
-from app.models.schemas import (
-    EdgePredicate,
-    EdgeProposal,
-    ExtractionResult,
-    MicroBlockSchema,
-    NodeType,
-)
+from app.models.schemas import EdgePredicate, EdgeProposal, ExtractionResult, MicroBlockSchema
 from app.services import consolidation_service, graph_service
-from app.services.predicate_registry import normalize_edge_semantics
+from app.services.extraction_service import coerce_node_type, normalize_raw_edges
 from app.services.llm_router import run_llm_task
-from app.utils.text_utils import to_plain_text, strip_llm_code_fences
+from app.utils.text_utils import strip_llm_code_fences, to_plain_text
 
 logger = logging.getLogger("kgms.trusted_knowledge")
 
-HTTP_HEADERS = {
-    "User-Agent": "KGMS-KnowledgeGraph/1.0 (https://localhost; personal-learning-tool)"
-}
+HTTP_HEADERS = {"User-Agent": "KGMS-KnowledgeGraph/1.0 (https://localhost; personal-learning-tool)"}
 
 PEER_REVIEWED_DOMAINS = {
-    "arxiv.org",
-    "doi.org",
-    "dx.doi.org",
-    "pubmed.ncbi.nlm.nih.gov",
-    "pmc.ncbi.nlm.nih.gov",
-    "ncbi.nlm.nih.gov",
-    "nature.com",
-    "science.org",
-    "ieee.org",
-    "ieeexplore.ieee.org",
-    "acm.org",
-    "dl.acm.org",
-    "jmlr.org",
-    "proceedings.mlr.press",
-    "neurips.cc",
-    "papers.nips.cc",
-    "openreview.net",
-    "springer.com",
-    "link.springer.com",
-    "sciencedirect.com",
-    "academic.oup.com",
-    "cell.com",
-    "thelancet.com",
-    "nejm.org",
-    "jstor.org",
-    "semanticscholar.org",
-    "openalex.org",
-    "aclweb.org",
-    "aclanthology.org",
+    "arxiv.org", "doi.org", "dx.doi.org", "pubmed.ncbi.nlm.nih.gov", "pmc.ncbi.nlm.nih.gov",
+    "ncbi.nlm.nih.gov", "nature.com", "science.org", "ieee.org", "ieeexplore.ieee.org",
+    "acm.org", "dl.acm.org", "jmlr.org", "proceedings.mlr.press", "neurips.cc",
+    "papers.nips.cc", "openreview.net", "springer.com", "link.springer.com", "sciencedirect.com",
+    "academic.oup.com", "cell.com", "thelancet.com", "nejm.org", "jstor.org",
+    "semanticscholar.org", "openalex.org", "aclweb.org", "aclanthology.org",
 }
-
 INSTITUTIONAL_DOMAINS = {
-    "plato.stanford.edu",
-    "stanford.edu",
-    "mitpress.mit.edu",
-    "ocw.mit.edu",
-    "openstax.org",
-    "who.int",
-    "nih.gov",
-    "nasa.gov",
-    "nist.gov",
-    "w3.org",
-    "rfc-editor.org",
-    "developer.mozilla.org",
-    "docs.python.org",
-    "scikit-learn.org",
-    "pytorch.org",
-    "tensorflow.org",
-    "react.dev",
-    "kubernetes.io",
-    "postgresql.org",
-    "neo4j.com",
+    "plato.stanford.edu", "stanford.edu", "mitpress.mit.edu", "ocw.mit.edu", "openstax.org",
+    "who.int", "nih.gov", "nasa.gov", "nist.gov", "w3.org", "rfc-editor.org",
+    "developer.mozilla.org", "docs.python.org", "scikit-learn.org", "pytorch.org",
+    "tensorflow.org", "react.dev", "kubernetes.io", "postgresql.org", "neo4j.com",
 }
-
-REFERENCE_DOMAINS = {
-    "en.wikipedia.org",
-    "wikipedia.org",
-    "britannica.com",
-    "khanacademy.org",
-    "scholarpedia.org",
-}
-
-TRUST_RANK = {
-    "PEER_REVIEWED": 4,
-    "INSTITUTIONAL": 3,
-    "REFERENCE": 2,
-    "USER_PROVIDED": 1,
-    "UNVERIFIED": 0,
-}
+REFERENCE_DOMAINS = {"en.wikipedia.org", "wikipedia.org", "britannica.com", "khanacademy.org", "scholarpedia.org"}
+TRUST_RANK = {"PEER_REVIEWED": 4, "INSTITUTIONAL": 3, "REFERENCE": 2, "USER_PROVIDED": 1, "UNVERIFIED": 0}
+_INSTITUTIONAL_TLDS = (".edu", ".gov", ".ac.uk", ".edu.au", ".ac.in")
 
 
 def _extract_domain(url_or_host: str) -> str:
-    """Extracts normalized lowercase hostname without 'www.' prefix."""
     text = (url_or_host or "").strip()
-    if "://" in text:
-        host = urlparse(text).hostname or ""
-    else:
-        host = text.split("/")[0].split(":")[0]
+    host = (urlparse(text).hostname or "") if "://" in text else text.split("/")[0].split(":")[0]
     host = host.lower().strip(".")
-    if host.startswith("www."):
-        host = host[4:]
-    return host
+    return host[4:] if host.startswith("www.") else host
+
+
+def _domain_in(domain: str, allowlist: set[str]) -> bool:
+    return any(domain == d or domain.endswith(f".{d}") for d in allowlist)
 
 
 def classify_domain_trust(url_or_domain: str) -> str:
-    """
-    Classifies a URL or hostname into a verifiable trust tier.
-    Matches exact reputable domains or institutional TLD suffixes (.edu, .gov, .ac.uk).
-    """
     domain = _extract_domain(url_or_domain)
     if not domain:
         return "UNVERIFIED"
-
-    for d in PEER_REVIEWED_DOMAINS:
-        if domain == d or domain.endswith(f".{d}"):
-            return "PEER_REVIEWED"
-
-    if (
-        domain.endswith(".edu")
-        or domain.endswith(".gov")
-        or domain.endswith(".ac.uk")
-        or domain.endswith(".edu.au")
-        or domain.endswith(".ac.in")
-    ):
+    if _domain_in(domain, PEER_REVIEWED_DOMAINS):
+        return "PEER_REVIEWED"
+    if domain.endswith(_INSTITUTIONAL_TLDS) or _domain_in(domain, INSTITUTIONAL_DOMAINS):
         return "INSTITUTIONAL"
-
-    for d in INSTITUTIONAL_DOMAINS:
-        if domain == d or domain.endswith(f".{d}"):
-            return "INSTITUTIONAL"
-
-    for d in REFERENCE_DOMAINS:
-        if domain == d or domain.endswith(f".{d}"):
-            return "REFERENCE"
-
+    if _domain_in(domain, REFERENCE_DOMAINS):
+        return "REFERENCE"
     return "UNVERIFIED"
 
 
 def _is_public_http_url(url: str) -> bool:
-    """Validates HTTP(S) URL and blocks private/loopback/reserved IPs to prevent SSRF."""
     try:
         parsed = urlparse((url or "").strip())
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             return False
-        host = parsed.hostname
-        if host.lower() in ("localhost", "127.0.0.1", "::1"):
+        if parsed.hostname.lower() in ("localhost", "127.0.0.1", "::1"):
             return False
-        infos = socket.getaddrinfo(host, None)
-        for info in infos:
-            ip_str = info[4][0]
-            ip_obj = ipaddress.ip_address(ip_str.split("%")[0])
-            if (
-                ip_obj.is_private
-                or ip_obj.is_loopback
-                or ip_obj.is_link_local
-                or ip_obj.is_multicast
-                or ip_obj.is_reserved
-                or ip_obj.is_unspecified
-            ):
+        for info in socket.getaddrinfo(parsed.hostname, None):
+            ip_obj = ipaddress.ip_address(info[4][0].split("%")[0])
+            if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved or ip_obj.is_unspecified:
                 return False
         return True
     except Exception:
@@ -184,14 +80,9 @@ def _is_public_http_url(url: str) -> bool:
 
 
 def _reconstruct_openalex_abstract(inv_index: Optional[Dict[str, List[int]]]) -> str:
-    """Reconstructs plain-text abstract from OpenAlex inverted index format."""
-    if not inv_index or not isinstance(inv_index, dict):
+    if not isinstance(inv_index, dict) or not inv_index:
         return ""
-    positions: List[tuple[int, str]] = []
-    for word, idxs in inv_index.items():
-        if isinstance(idxs, list):
-            for idx in idxs:
-                positions.append((idx, word))
+    positions = [(idx, word) for word, idxs in inv_index.items() if isinstance(idxs, list) for idx in idxs]
     if not positions:
         return ""
     positions.sort(key=lambda x: x[0])
@@ -201,235 +92,166 @@ def _reconstruct_openalex_abstract(inv_index: Optional[Dict[str, List[int]]]) ->
 def _build_search_query(topic_title: str, heading: str) -> str:
     clean_topic = re.sub(r"^untitled note(\s*\(\d+\))?$", "", (topic_title or "").strip(), flags=re.IGNORECASE).strip()
     clean_heading = (heading or "").strip()
-    if not clean_topic or clean_topic.lower() in clean_heading.lower():
-        return clean_heading
-    return f"{clean_topic} {clean_heading}"
+    return clean_heading if not clean_topic or clean_topic.lower() in clean_heading.lower() else f"{clean_topic} {clean_heading}"
+
+
+def _source_item(
+    title: str, url: str, domain: str, trust_tier: str, provider: str, snippet: str,
+    published_year: Optional[int] = None, citation_count: Optional[int] = None, venue: Optional[str] = None,
+) -> Dict[str, Any]:
+    return {
+        "title": title,
+        "url": url,
+        "domain": domain,
+        "trustTier": trust_tier,
+        "provider": provider,
+        "publishedYear": published_year,
+        "citationCount": citation_count,
+        "venue": venue,
+        "snippet": snippet,
+    }
 
 
 async def _fetch_openalex_sources(client: httpx.AsyncClient, query: str, limit: int = 2) -> List[Dict[str, Any]]:
-    """Queries OpenAlex for high-citation peer-reviewed papers with abstracts."""
-    url = "https://api.openalex.org/works"
-    params = {
-        "search": query,
-        "filter": "has_abstract:true",
-        "per-page": limit,
-        "sort": "cited_by_count:desc",
-    }
     try:
-        resp = await client.get(url, params=params, timeout=8.0)
+        resp = await client.get(
+            "https://api.openalex.org/works",
+            params={"search": query, "filter": "has_abstract:true", "per-page": limit, "sort": "cited_by_count:desc"},
+            timeout=8.0,
+        )
         if resp.status_code != 200:
             return []
-        data = resp.json()
         out = []
-        for work in data.get("results", []):
-            abstract = _reconstruct_openalex_abstract(work.get("abstract_inverted_index"))
-            if not abstract:
+        for w in resp.json().get("results", []):
+            abstract = _reconstruct_openalex_abstract(w.get("abstract_inverted_index"))
+            loc = w.get("primary_location") or {}
+            landing = loc.get("landing_page_url") or w.get("doi") or w.get("id") or ""
+            if not abstract or not landing:
                 continue
-            loc = work.get("primary_location") or {}
-            landing = loc.get("landing_page_url") or work.get("doi") or work.get("id") or ""
-            if not landing:
-                continue
-            source_obj = loc.get("source") or {}
-            venue = source_obj.get("display_name") or ""
-            domain = _extract_domain(landing)
-            trust_tier = classify_domain_trust(landing)
-            if trust_tier == "UNVERIFIED":
-                trust_tier = "PEER_REVIEWED"  # Indexed scholarly work in OpenAlex with DOI/citation metadata
-            out.append({
-                "title": work.get("title") or "Scholarly Work",
-                "url": landing,
-                "domain": domain or "openalex.org",
-                "trustTier": trust_tier,
-                "provider": "OpenAlex",
-                "publishedYear": work.get("publication_year"),
-                "citationCount": work.get("cited_by_count"),
-                "venue": venue or None,
-                "snippet": abstract[:650],
-            })
+            tier = classify_domain_trust(landing)
+            out.append(_source_item(
+                title=w.get("title") or "Scholarly Work",
+                url=landing,
+                domain=_extract_domain(landing) or "openalex.org",
+                trust_tier="PEER_REVIEWED" if tier == "UNVERIFIED" else tier,
+                provider="OpenAlex",
+                published_year=w.get("publication_year"),
+                citation_count=w.get("cited_by_count"),
+                venue=(loc.get("source") or {}).get("display_name") or None,
+                snippet=abstract[:650],
+            ))
         return out
     except Exception as e:
-        logger.debug(f"OpenAlex fetch failed for '{query}': {e}")
+        logger.debug("OpenAlex fetch failed for '%s': %s", query, e)
         return []
 
 
 async def _fetch_wikipedia_sources(client: httpx.AsyncClient, query: str, limit: int = 1) -> List[Dict[str, Any]]:
-    """Queries Wikipedia Search + REST Summary API for vetted encyclopedic context."""
-    search_url = "https://en.wikipedia.org/w/api.php"
-    params = {
-        "action": "query",
-        "list": "search",
-        "srsearch": query,
-        "format": "json",
-        "srlimit": limit,
-    }
     try:
-        s_resp = await client.get(search_url, params=params, timeout=6.0)
+        s_resp = await client.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={"action": "query", "list": "search", "srsearch": query, "format": "json", "srlimit": limit},
+            timeout=6.0,
+        )
         if s_resp.status_code != 200:
             return []
-        hits = s_resp.json().get("query", {}).get("search", [])
         out = []
-        for hit in hits:
-            page_title = hit.get("title")
-            if not page_title:
+        for hit in s_resp.json().get("query", {}).get("search", []):
+            title = hit.get("title")
+            if not title:
                 continue
-            sum_url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{quote(page_title.replace(' ', '_'))}"
-            r_sum = await client.get(sum_url, timeout=6.0)
+            slug = quote(title.replace(" ", "_"))
+            r_sum = await client.get(f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}", timeout=6.0)
             if r_sum.status_code != 200:
                 continue
             s_data = r_sum.json()
             extract = (s_data.get("extract") or "").strip()
-            page_url = (
-                s_data.get("content_urls", {}).get("desktop", {}).get("page")
-                or f"https://en.wikipedia.org/wiki/{quote(page_title.replace(' ', '_'))}"
-            )
             if not extract:
                 continue
-            out.append({
-                "title": f"{page_title} — Wikipedia",
-                "url": page_url,
-                "domain": "en.wikipedia.org",
-                "trustTier": "REFERENCE",
-                "provider": "Wikipedia",
-                "publishedYear": None,
-                "citationCount": None,
-                "venue": "Wikipedia Encyclopedia",
-                "snippet": extract[:650],
-            })
+            page_url = s_data.get("content_urls", {}).get("desktop", {}).get("page") or f"https://en.wikipedia.org/wiki/{slug}"
+            out.append(_source_item(f"{title} — Wikipedia", page_url, "en.wikipedia.org", "REFERENCE", "Wikipedia", extract[:650], venue="Wikipedia Encyclopedia"))
         return out
     except Exception as e:
-        logger.debug(f"Wikipedia fetch failed for '{query}': {e}")
+        logger.debug("Wikipedia fetch failed for '%s': %s", query, e)
         return []
 
 
 async def _fetch_arxiv_sources(client: httpx.AsyncClient, query: str, limit: int = 1) -> List[Dict[str, Any]]:
-    """Opportunistically queries arXiv with a tight timeout for STEM preprints."""
-    url = "https://export.arxiv.org/api/query"
-    params = {"search_query": f"all:{query}", "max_results": limit}
     try:
-        resp = await client.get(url, params=params, timeout=4.5)
+        resp = await client.get("https://export.arxiv.org/api/query", params={"search_query": f"all:{query}", "max_results": limit}, timeout=4.5)
         if resp.status_code != 200:
             return []
-        xml_text = re.sub(r"<!DOCTYPE[^>]*>", "", resp.text, flags=re.IGNORECASE)
-        root = ET.fromstring(xml_text)
+        root = ET.fromstring(re.sub(r"<!DOCTYPE[^>]*>", "", resp.text, flags=re.IGNORECASE))
         ns = {"atom": "http://www.w3.org/2005/Atom"}
         out = []
         for entry in root.findall("atom:entry", ns):
-            title_el = entry.find("atom:title", ns)
-            summary_el = entry.find("atom:summary", ns)
-            id_el = entry.find("atom:id", ns)
-            pub_el = entry.find("atom:published", ns)
-            title = " ".join((title_el.text or "").split()) if title_el is not None else ""
-            summary = " ".join((summary_el.text or "").split()) if summary_el is not None else ""
+            t_el, s_el, id_el, p_el = entry.find("atom:title", ns), entry.find("atom:summary", ns), entry.find("atom:id", ns), entry.find("atom:published", ns)
+            title = " ".join((t_el.text or "").split()) if t_el is not None else ""
+            summary = " ".join((s_el.text or "").split()) if s_el is not None else ""
             link = (id_el.text or "").strip() if id_el is not None else ""
             if not title or not summary or not link:
                 continue
-            year = None
-            if pub_el is not None and pub_el.text and len(pub_el.text) >= 4 and pub_el.text[:4].isdigit():
-                year = int(pub_el.text[:4])
-            out.append({
-                "title": title,
-                "url": link,
-                "domain": "arxiv.org",
-                "trustTier": "PEER_REVIEWED",
-                "provider": "arXiv",
-                "publishedYear": year,
-                "citationCount": None,
-                "venue": "arXiv",
-                "snippet": summary[:650],
-            })
+            year = int(p_el.text[:4]) if p_el is not None and p_el.text and len(p_el.text) >= 4 and p_el.text[:4].isdigit() else None
+            out.append(_source_item(title, link, "arxiv.org", "PEER_REVIEWED", "arXiv", summary[:650], published_year=year, venue="arXiv"))
         return out
     except Exception as e:
-        logger.debug(f"arXiv fetch skipped/failed for '{query}': {e}")
+        logger.debug("arXiv fetch skipped for '%s': %s", query, e)
         return []
 
 
-async def _fetch_gemini_grounded_sources(
-    client: httpx.AsyncClient, query: str, strict_trusted_only: bool
-) -> List[Dict[str, Any]]:
-    """
-    Opportunistically calls Gemini Google Search grounding when GEMINI_API_KEY is active.
-    Degrades silently when quota/429 occurs so OpenAlex/Wikipedia remain reliable.
-    """
+async def _fetch_gemini_grounded_sources(client: httpx.AsyncClient, query: str, strict_trusted_only: bool) -> List[Dict[str, Any]]:
     if not settings.GEMINI_API_KEY:
         return []
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={settings.GEMINI_API_KEY}"
-    payload = {
-        "contents": [{
-            "parts": [{
-                "text": f"Provide a concise authoritative factual summary for '{query}' citing academic, university (.edu), government (.gov), or official technical documentation."
-            }]
-        }],
-        "tools": [{"google_search": {}}],
-    }
     try:
-        resp = await client.post(url, json=payload, timeout=9.0)
+        resp = await client.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={settings.GEMINI_API_KEY}",
+            json={
+                "contents": [{"parts": [{"text": f"Provide a concise authoritative factual summary for '{query}' citing academic, university (.edu), government (.gov), or official technical documentation."}]}],
+                "tools": [{"google_search": {}}],
+            },
+            timeout=9.0,
+        )
         if resp.status_code != 200:
             return []
-        data = resp.json()
-        cand = (data.get("candidates") or [{}])[0]
-        text_parts = cand.get("content", {}).get("parts", [])
-        summary_snippet = " ".join(p.get("text", "") for p in text_parts).strip()[:500]
-        chunks = cand.get("groundingMetadata", {}).get("groundingChunks", [])
+        cand = (resp.json().get("candidates") or [{}])[0]
+        snippet = " ".join(p.get("text", "") for p in cand.get("content", {}).get("parts", [])).strip()[:500]
         out = []
-        for ch in chunks:
+        for ch in cand.get("groundingMetadata", {}).get("groundingChunks", []):
             web = ch.get("web") or {}
-            uri = web.get("uri") or ""
-            title = web.get("title") or ""
+            uri, title = web.get("uri") or "", web.get("title") or ""
             if not uri or not title:
                 continue
-            # Gemini Search grounding often exposes the target domain in `title`
             tier = classify_domain_trust(title)
             if tier == "UNVERIFIED":
                 tier = classify_domain_trust(uri)
             if strict_trusted_only and tier == "UNVERIFIED":
                 continue
-            out.append({
-                "title": title,
-                "url": uri,
-                "domain": _extract_domain(title) or _extract_domain(uri),
-                "trustTier": tier if tier != "UNVERIFIED" else "REFERENCE",
-                "provider": "Gemini Search",
-                "publishedYear": None,
-                "citationCount": None,
-                "venue": None,
-                "snippet": summary_snippet,
-            })
+            out.append(_source_item(title, uri, _extract_domain(title) or _extract_domain(uri), tier if tier != "UNVERIFIED" else "REFERENCE", "Gemini Search", snippet))
         return out[:2]
     except Exception as e:
-        logger.debug(f"Gemini grounding skipped for '{query}': {e}")
+        logger.debug("Gemini grounding skipped for '%s': %s", query, e)
         return []
 
 
 async def _fetch_custom_url(client: httpx.AsyncClient, url: str) -> Optional[Dict[str, Any]]:
-    """SSRF-safe fetch of user-provided trusted URL."""
     clean_url = (url or "").strip()
     if not _is_public_http_url(clean_url):
-        logger.warning(f"Rejected unsafe or non-public custom URL: {clean_url}")
+        logger.warning("Rejected unsafe or non-public custom URL: %s", clean_url)
         return None
     try:
         resp = await client.get(clean_url, timeout=7.0, follow_redirects=False)
         if resp.status_code >= 300 or "text" not in resp.headers.get("content-type", ""):
             return None
         html = resp.text[:60000]
-        title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
-        page_title = unescape(" ".join(title_match.group(1).split())) if title_match else _extract_domain(clean_url)
+        m = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
+        page_title = unescape(" ".join(m.group(1).split())) if m else _extract_domain(clean_url)
         plain = to_plain_text(html)
         if not plain:
             return None
         tier = classify_domain_trust(clean_url)
-        return {
-            "title": page_title[:160],
-            "url": clean_url,
-            "domain": _extract_domain(clean_url),
-            "trustTier": tier if tier != "UNVERIFIED" else "USER_PROVIDED",
-            "provider": "User URL",
-            "publishedYear": None,
-            "citationCount": None,
-            "venue": None,
-            "snippet": plain[:800],
-        }
+        return _source_item(page_title[:160], clean_url, _extract_domain(clean_url), tier if tier != "UNVERIFIED" else "USER_PROVIDED", "User URL", plain[:800])
     except Exception as e:
-        logger.debug(f"Failed custom URL '{clean_url}': {e}")
+        logger.debug("Failed custom URL '%s': %s", clean_url, e)
         return None
 
 
@@ -440,91 +262,58 @@ async def discover_trusted_sources(
     include_wikipedia: bool = True,
     custom_urls: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """
-    Retrieves and ranks verified reputable sources across headings.
-    Returns {'sources': [...], 'heading_source_map': {heading: [source_ids]}}.
-    """
-    clean_headings = [h.strip() for h in headings if h and h.strip()][:6]
-    if not clean_headings:
-        clean_headings = [topic_title.strip() or "Overview"]
+    clean_headings = [h.strip() for h in headings if h and h.strip()][:6] or [topic_title.strip() or "Overview"]
 
     async with httpx.AsyncClient(headers=HTTP_HEADERS) as client:
-        # Run retrieval per heading concurrently
-        async def gather_for_heading(h: str):
-            async def _query_providers(query_str: str) -> List[Dict[str, Any]]:
-                tasks = [
-                    _fetch_openalex_sources(client, query_str, limit=2),
-                    _fetch_arxiv_sources(client, query_str, limit=1),
-                    _fetch_gemini_grounded_sources(client, query_str, strict_trusted_only=strict_trusted_only),
-                ]
-                if include_wikipedia:
-                    tasks.append(_fetch_wikipedia_sources(client, query_str, limit=1))
-                batches = await asyncio.gather(*tasks, return_exceptions=True)
-                out: List[Dict[str, Any]] = []
-                for b in batches:
-                    if isinstance(b, list):
-                        out.extend(b)
-                return out
+        async def _query(q: str) -> List[Dict[str, Any]]:
+            tasks = [
+                _fetch_openalex_sources(client, q, limit=2),
+                _fetch_arxiv_sources(client, q, limit=1),
+                _fetch_gemini_grounded_sources(client, q, strict_trusted_only=strict_trusted_only),
+            ] + ([_fetch_wikipedia_sources(client, q, limit=1)] if include_wikipedia else [])
+            return [item for batch in await asyncio.gather(*tasks, return_exceptions=True) if isinstance(batch, list) for item in batch]
 
+        async def _for_heading(h: str):
             q = _build_search_query(topic_title, h)
-            collected = await _query_providers(q)
-            if not collected and q.lower() != h.strip().lower():
-                collected = await _query_providers(h.strip())
-            return h, collected
-
-        heading_tasks = [gather_for_heading(h) for h in clean_headings]
-        custom_tasks = [_fetch_custom_url(client, u) for u in (custom_urls or [])[:5]]
+            found = await _query(q)
+            if not found and q.lower() != h.strip().lower():
+                found = await _query(h.strip())
+            return h, found
 
         heading_results, custom_results = await asyncio.gather(
-            asyncio.gather(*heading_tasks),
-            asyncio.gather(*custom_tasks),
+            asyncio.gather(*(_for_heading(h) for h in clean_headings)),
+            asyncio.gather(*(_fetch_custom_url(client, u) for u in (custom_urls or [])[:5])),
         )
 
-    # Deduplicate by URL/title and rank by trust tier + citations
-    merged_by_key: Dict[str, Dict[str, Any]] = {}
-    heading_raw_keys: Dict[str, List[str]] = {h: [] for h in clean_headings}
+    merged: Dict[str, Dict[str, Any]] = {}
+    heading_keys: Dict[str, List[str]] = {h: [] for h in clean_headings}
 
-    def _register(src: Dict[str, Any], h_name: Optional[str] = None):
+    def _register(src: Dict[str, Any], h_name: Optional[str] = None) -> None:
         key = src["url"].rstrip("/").lower()
-        if key not in merged_by_key:
-            merged_by_key[key] = src
-        if h_name and key not in heading_raw_keys[h_name]:
-            heading_raw_keys[h_name].append(key)
+        merged.setdefault(key, src)
+        if h_name and key not in heading_keys[h_name]:
+            heading_keys[h_name].append(key)
 
     for c_src in custom_results:
         if c_src:
             _register(c_src)
-
     for h_name, items in heading_results:
         for src in items:
-            if strict_trusted_only and src["trustTier"] == "UNVERIFIED":
-                continue
-            _register(src, h_name)
+            if not (strict_trusted_only and src["trustTier"] == "UNVERIFIED"):
+                _register(src, h_name)
 
-    ranked = sorted(
-        merged_by_key.values(),
-        key=lambda s: (
-            TRUST_RANK.get(s["trustTier"], 0),
-            s.get("citationCount") or 0,
-        ),
-        reverse=True,
-    )[:12]
-
+    ranked = sorted(merged.values(), key=lambda s: (TRUST_RANK.get(s["trustTier"], 0), s.get("citationCount") or 0), reverse=True)[:12]
     key_to_id: Dict[str, str] = {}
     sources_out: List[Dict[str, Any]] = []
     for idx, src in enumerate(ranked, start=1):
         sid = f"S{idx}"
-        key = src["url"].rstrip("/").lower()
-        key_to_id[key] = sid
+        key_to_id[src["url"].rstrip("/").lower()] = sid
         sources_out.append({"id": sid, **src})
 
-    heading_source_map: Dict[str, List[str]] = {}
-    for h_name in clean_headings:
-        sids = [key_to_id[k] for k in heading_raw_keys.get(h_name, []) if k in key_to_id]
-        if not sids and sources_out:
-            sids = [s["id"] for s in sources_out[:2]]
-        heading_source_map[h_name] = sids
-
+    heading_source_map = {
+        h: ([key_to_id[k] for k in heading_keys.get(h, []) if k in key_to_id] or ([s["id"] for s in sources_out[:2]] if sources_out else []))
+        for h in clean_headings
+    }
     return {"sources": sources_out, "heading_source_map": heading_source_map}
 
 
@@ -537,228 +326,111 @@ async def generate_knowledge_from_headings(
     custom_urls: Optional[List[str]] = None,
     queue_to_staging: bool = True,
 ) -> Dict[str, Any]:
-    """
-    1. Discovers verified authoritative sources for each heading.
-    2. Uses the attached AI (Gemini / Groq) to synthesize grounded heading study notes
-       and extract atomic MicroBlocks + relationships strictly cited to S1..Sn.
-    3. Optionally queues MicroBlocks, internal edges, and cross-topic edges to Staging Inbox.
-    """
     clean_topic = (topic_title or "Untitled Note").strip() or "Untitled Note"
-    clean_headings = [h.strip() for h in headings if h and h.strip()][:6]
-    if not clean_headings:
-        clean_headings = [clean_topic]
+    clean_headings = [h.strip() for h in headings if h and h.strip()][:6] or [clean_topic]
 
-    discovery = await discover_trusted_sources(
-        topic_title=clean_topic,
-        headings=clean_headings,
-        strict_trusted_only=strict_trusted_only,
-        include_wikipedia=include_wikipedia,
-        custom_urls=custom_urls,
-    )
-    sources = discovery["sources"]
-    sources_by_id = {s["id"]: s for s in sources}
-    heading_source_map = discovery["heading_source_map"]
-
+    discovery = await discover_trusted_sources(clean_topic, clean_headings, strict_trusted_only, include_wikipedia, custom_urls)
+    sources, heading_map = discovery["sources"], discovery["heading_source_map"]
     if not sources:
         return {
             "status": "no_sources",
             "message": "No verifiable trusted sources matched those headings. Try refining headings or pasting a trusted URL.",
             "topic_title": clean_topic,
-            "sources": [],
-            "sections": [],
-            "nodes": [],
-            "edges": [],
-            "added_to_staging": 0,
+            "sources": [], "sections": [], "nodes": [], "edges": [], "added_to_staging": 0,
         }
 
-    # Build grounded prompt using ONLY verified sources
-    source_block_lines = []
+    sources_by_id = {s["id"]: s for s in sources}
+    source_lines = []
     for s in sources:
         meta = f"{s['trustTier']} | {s['provider']} ({s['domain']})"
         if s.get("publishedYear"):
             meta += f", {s['publishedYear']}"
         if s.get("citationCount"):
             meta += f", cited {s['citationCount']}x"
-        source_block_lines.append(f"[{s['id']}] {s['title']} [{meta}]\nURL: {s['url']}\nExcerpt: {s.get('snippet', '')}\n")
-
+        source_lines.append(f"[{s['id']}] {s['title']} [{meta}]\nURL: {s['url']}\nExcerpt: {s.get('snippet', '')}\n")
+    source_block = "\n".join(source_lines)
     existing_plain = to_plain_text(existing_content)[:1200]
     prompt = (
-        f"Topic: {clean_topic}\n"
-        f"Headings to expand:\n" + "\n".join(f"- {h}" for h in clean_headings) + "\n\n"
+        f"Topic: {clean_topic}\nHeadings to expand:\n" + "\n".join(f"- {h}" for h in clean_headings) + "\n\n"
         + (f"Existing learner notes (preserve and complement):\n{existing_plain}\n\n" if existing_plain else "")
-        + "VERIFIED TRUSTED SOURCES (cite ONLY using these IDs):\n"
-        + "\n".join(source_block_lines)
-        + """
-Instructions:
-1. For EACH heading above, produce `sections` with concise, deeply educational HTML (`<p>` and `<ul><li>...</li></ul>`) grounded strictly in the verified sources above, embedding inline source markers like `[S1]`.
-2. Break the key ideas across all headings into atomic Justin Sung MicroBlocks (`nodes`) of type:
-   - `Definition` (core concept), `Feature` (mechanism/attribute), `Pro` (strength), `Con` (limitation/caveat), `Example` (concrete illustration).
-   Each node MUST include `heading` (which heading it belongs to) and `citationIds` (array of matching `S#` IDs from the sources list).
-3. Identify directed active-voice relationships (`edges`) between nodes using ONLY these 7 canonical predicates (source acts on target; NEVER invent passive *_BY suffixes):
-   `ENABLES`, `EXTENDS`, `PART_OF`, `EXEMPLIFIES`, `CONTRADICTS`, `ANALOGOUS_TO`, `RELATES_TO`.
-   Include `verbalLabel` (1-4 concise lowercase words reading naturally) and `rationale` (1 short sentence).
-4. Never fabricate URLs or cite source IDs not present in VERIFIED TRUSTED SOURCES.
-
-Respond ONLY with raw JSON matching:
-{
-  "sections": [
-    {"heading": "...", "summaryHtml": "<p>...</p><ul><li>...</li></ul>", "citationIds": ["S1"]}
-  ],
-  "nodes": [
-    {"id": "lowercase_slug", "type": "Definition", "title": "2-4 Word Title", "content": "Clear explanation...", "heading": "...", "citationIds": ["S1"]}
-  ],
-  "edges": [
-    {"source_id": "slug_1", "target_id": "slug_2", "predicate": "ENABLES", "verbalLabel": "drives updates in", "rationale": "Why link holds.", "confidence": 0.9}
-  ]
-}
-"""
+        + f"VERIFIED TRUSTED SOURCES (cite ONLY using these IDs):\n{source_block}\n"
+        "Instructions:\n"
+        "1. For EACH heading above, produce `sections` with concise educational HTML (`<p>` and `<ul><li>...</li></ul>`) strictly grounded in the verified sources with inline `[S#]` markers.\n"
+        "2. Break key ideas into atomic Justin Sung MicroBlocks (`nodes`) of type `Definition`, `Feature`, `Pro`, `Con`, or `Example`, each with `heading` and `citationIds`.\n"
+        "3. Identify active-voice `edges` using ONLY: `ENABLES`, `EXTENDS`, `PART_OF`, `EXEMPLIFIES`, `CONTRADICTS`, `ANALOGOUS_TO`, `RELATES_TO` (include `verbalLabel` and `rationale`).\n"
+        "4. Never fabricate URLs or source IDs.\n\n"
+        'Respond ONLY with raw JSON: {"sections": [{"heading": "...", "summaryHtml": "<p>...</p>", "citationIds": ["S1"]}], '
+        '"nodes": [{"id": "slug", "type": "Definition", "title": "2-4 Word Title", "content": "...", "heading": "...", "citationIds": ["S1"]}], '
+        '"edges": [{"source_id": "s1", "target_id": "s2", "predicate": "ENABLES", "verbalLabel": "enables", "rationale": "...", "confidence": 0.9}]}'
     )
-
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "You are an expert academic research assistant and cognitive learning scientist. "
-                "You synthesize rigorous, source-cited knowledge from verified scholarly and reference sources. Output valid JSON only."
-            ),
-        },
-        {"role": "user", "content": prompt},
-    ]
-
-    raw_response = await run_llm_task(
+    raw = await run_llm_task(
         task_name="synthesize_from_sources",
-        messages=messages,
+        messages=[
+            {"role": "system", "content": "You are an expert academic research assistant and cognitive learning scientist. You synthesize rigorous, source-cited knowledge from verified scholarly and reference sources. Output valid JSON only."},
+            {"role": "user", "content": prompt},
+        ],
         response_format={"type": "json_object"},
     )
-    parsed = json.loads(strip_llm_code_fences(raw_response))
+    parsed = json.loads(strip_llm_code_fences(raw))
 
-    # Validate sections & filter citation IDs
-    sections_out: List[Dict[str, Any]] = []
-    for sec in parsed.get("sections", []):
-        h_name = (sec.get("heading") or "").strip() or clean_headings[0]
-        valid_cids = [cid for cid in (sec.get("citationIds") or []) if cid in sources_by_id]
-        if not valid_cids:
-            valid_cids = heading_source_map.get(h_name, [sources[0]["id"]])
-        sections_out.append({
+    sections_out = [
+        {
             "heading": h_name,
             "summaryHtml": (sec.get("summaryHtml") or "").strip(),
-            "citationIds": valid_cids,
-        })
+            "citationIds": [c for c in (sec.get("citationIds") or []) if c in sources_by_id] or heading_map.get(h_name, [sources[0]["id"]]),
+        }
+        for sec in parsed.get("sections", [])
+        for h_name in [(sec.get("heading") or "").strip() or clean_headings[0]]
+    ]
 
-    # Validate nodes & attach full verified citation payloads
     micro_schemas: List[MicroBlockSchema] = []
     nodes_out: List[Dict[str, Any]] = []
-    valid_node_ids = set()
-
     for n in parsed.get("nodes", []):
         nid = re.sub(r"[^a-z0-9_]+", "_", (n.get("id") or n.get("title") or "").lower()).strip("_")
-        if not nid:
-            continue
-        try:
-            ntype = NodeType(n.get("type"))
-        except ValueError:
-            ntype = NodeType.DEFINITION
-        title = (n.get("title") or nid.replace("_", " ").title()).strip()
         content = (n.get("content") or "").strip()
-        if not content:
+        if not nid or not content:
             continue
-        heading_ref = (n.get("heading") or "").strip() or clean_headings[0]
-
-        cids = [cid for cid in (n.get("citationIds") or []) if cid in sources_by_id]
-        if not cids:
-            cids = heading_source_map.get(heading_ref, [sources[0]["id"]])
-
+        ntype = coerce_node_type(n.get("type"))
+        title = (n.get("title") or nid.replace("_", " ").title()).strip()
+        h_ref = (n.get("heading") or "").strip() or clean_headings[0]
+        cids = [c for c in (n.get("citationIds") or []) if c in sources_by_id] or heading_map.get(h_ref, [sources[0]["id"]])
         citations = [
-            {
-                "id": sources_by_id[cid]["id"],
-                "title": sources_by_id[cid]["title"],
-                "url": sources_by_id[cid]["url"],
-                "domain": sources_by_id[cid]["domain"],
-                "trustTier": sources_by_id[cid]["trustTier"],
-                "provider": sources_by_id[cid]["provider"],
-                "publishedYear": sources_by_id[cid].get("publishedYear"),
-            }
-            for cid in cids
+            {k: sources_by_id[c].get(k) for k in ("id", "title", "url", "domain", "trustTier", "provider", "publishedYear")}
+            for c in cids
         ]
-
-        valid_node_ids.add(nid)
         micro_schemas.append(MicroBlockSchema(id=nid, type=ntype, title=title, content=content))
-        nodes_out.append({
-            "id": nid,
-            "type": ntype.value,
-            "title": title,
-            "content": content,
-            "parent_topic": clean_topic,
-            "heading": heading_ref,
-            "citations": citations,
-        })
+        nodes_out.append({"id": nid, "type": ntype.value, "title": title, "content": content, "parent_topic": clean_topic, "heading": h_ref, "citations": citations})
 
-    # Validate & normalize edges
-    edge_schemas: List[EdgeProposal] = []
-    edges_out: List[Dict[str, Any]] = []
-    for e in parsed.get("edges", []):
-        src_id = e.get("source_id")
-        tgt_id = e.get("target_id")
-        if not src_id or not tgt_id or src_id == tgt_id:
-            continue
-        norm = normalize_edge_semantics(
-            raw_predicate=e.get("predicate", ""),
-            source_id=src_id,
-            target_id=tgt_id,
-            verbal_label=e.get("verbalLabel"),
-            flip_on_passive=True,
+    norm_edges = normalize_raw_edges(parsed.get("edges", []), default_confidence=0.85)
+    edge_schemas = [
+        EdgeProposal(
+            source_id=e["source_id"], target_id=e["target_id"], predicate=EdgePredicate(e["predicate"]),
+            confidence=e["confidence"], verbalLabel=e["verbalLabel"], rationale=e["rationale"] or None,
         )
-        pred = EdgePredicate(norm["predicate"])
-        conf = float(e.get("confidence") or 0.85)
-        vlabel = norm["verbalLabel"]
-        rationale = (e.get("rationale") or "").strip() or None
-        edge_schemas.append(
-            EdgeProposal(
-                source_id=norm["source_id"],
-                target_id=norm["target_id"],
-                predicate=pred,
-                confidence=conf,
-                verbalLabel=vlabel,
-                rationale=rationale,
-            )
-        )
-        edges_out.append({
-            "source_id": norm["source_id"],
-            "target_id": norm["target_id"],
-            "predicate": pred.value,
-            "verbalLabel": vlabel,
-            "rationale": rationale or "",
-            "confidence": conf,
-        })
+        for e in norm_edges
+    ]
+    edges_out = [
+        {"source_id": e["source_id"], "target_id": e["target_id"], "predicate": e["predicate"], "verbalLabel": e["verbalLabel"], "rationale": e["rationale"], "confidence": e["confidence"]}
+        for e in norm_edges
+    ]
 
-    # Queue to Staging Inbox + propose cross-topic links if requested
-    added_count = 0
+    added = 0
     if queue_to_staging and (nodes_out or edges_out):
-        staging_items = [{"type": "node", "data": n} for n in nodes_out]
-        staging_items.extend({"type": "edge", "data": e} for e in edges_out)
-
+        staging_items = [{"type": "node", "data": n} for n in nodes_out] + [{"type": "edge", "data": e} for e in edges_out]
         if micro_schemas:
             try:
-                extraction = ExtractionResult(nodes=micro_schemas, edges=edge_schemas)
-                cross_edges = await consolidation_service._propose_cross_topic_edges(extraction, clean_topic)
-                staging_items.extend(cross_edges)
+                staging_items.extend(await consolidation_service._propose_cross_topic_edges(ExtractionResult(nodes=micro_schemas, edges=edge_schemas), clean_topic))
             except Exception as ce:
-                logger.warning(f"Cross-topic edge proposal skipped: {ce}")
-
-        added_count = await graph_service.add_to_staging(
-            staging_items, source="trusted_source", allow_update=True
-        )
+                logger.warning("Cross-topic edge proposal skipped: %s", ce)
+        added = await graph_service.add_to_staging(staging_items, source="trusted_source", allow_update=True)
 
     return {
         "status": "success",
-        "message": (
-            f"Synthesized {len(sections_out)} heading section(s) from {len(sources)} verified source(s)"
-            + (f" and added {added_count} item(s) to Staging Inbox." if queue_to_staging else ".")
-        ),
+        "message": f"Synthesized {len(sections_out)} heading section(s) from {len(sources)} verified source(s)" + (f" and added {added} item(s) to Staging Inbox." if queue_to_staging else "."),
         "topic_title": clean_topic,
         "sources": sources,
         "sections": sections_out,
         "nodes": nodes_out,
         "edges": edges_out,
-        "added_to_staging": added_count,
+        "added_to_staging": added,
     }
